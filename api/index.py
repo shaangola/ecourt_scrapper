@@ -45,6 +45,7 @@ class CaptchaVerifyRequest(BaseModel):
     cnr: str
     captcha_text: str = Field(..., min_length=3, max_length=12)
     session_cookies: dict[str, str] = Field(default_factory=dict)
+    app_token: str = ""
 
 
 class CauseListRequest(BaseModel):
@@ -55,6 +56,7 @@ class CauseListRequest(BaseModel):
     causelist_date: str  # DD-MM-YYYY or YYYY-MM-DD (normalized below)
     captcha_text: str = Field(..., min_length=3, max_length=12)
     session_cookies: dict[str, str] = Field(default_factory=dict)
+    app_token: str = ""
     cicri: str = "civ"  # "civ" or "cri"
 
 
@@ -170,7 +172,6 @@ def parse_cause_list_html(html_text: str) -> list[dict[str, str]]:
         cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
         if len(cols) < 2:
             continue
-        # Skip pure header/banner rows
         if cols[0].lower() in {"sr no", "sr. no.", "s.no", "serial no"}:
             continue
         link = tr.find("a", href=True)
@@ -255,22 +256,24 @@ async def init_case_lookup(cnr: str):
         captcha_uri: str | None = None
         debug_src: str | None = None
         diag = ""
+        app_token = ""
 
         if "image/" in content_type:
             ct = content_type.split(";")[0].strip()
             captcha_uri = f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode()
         else:
             parsed_json, _ = _decode_json_payload(cap_resp.text)
-            html_fragment = (
-                str(
+            if parsed_json:
+                app_token = str(parsed_json.get("app_token") or "")
+                html_fragment = str(
                     parsed_json.get("div_captcha")
                     or parsed_json.get("captcha_html")
                     or parsed_json.get("html")
                     or ""
                 )
-                if parsed_json
-                else cap_resp.text
-            )
+            else:
+                html_fragment = cap_resp.text
+
             soup = BeautifulSoup(html_fragment, "html.parser")
             img = soup.find("img")
             if img and img.get("src"):
@@ -285,6 +288,7 @@ async def init_case_lookup(cnr: str):
                 "blocked_upstream": True,
                 "fallback_portal_url": ECOURTS_BASE,
                 "diag": f"raw_src={debug_src!r}, {diag}",
+                "app_token": app_token,
                 "session_cookies": dict(client.cookies),
             }
 
@@ -293,6 +297,7 @@ async def init_case_lookup(cnr: str):
             "cnr": clean_cnr,
             "captcha": captcha_uri,
             "blocked_upstream": False,
+            "app_token": app_token,
             "session_cookies": dict(client.cookies),
         }
 
@@ -305,7 +310,7 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
         "cino": clean_cnr,
         "fcaptcha_code": payload.captcha_text.strip(),
         "ajax_req": "true",
-        "app_token": "",
+        "app_token": payload.app_token,
     }
 
     async with build_client(payload.session_cookies) as client:
@@ -320,8 +325,12 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
         raw_text = resp.text
         parsed_json, _ = _decode_json_payload(raw_text)
         if parsed_json is not None:
-            if parsed_json.get("status") is False or "Invalid Captcha" in str(parsed_json):
-                raise HTTPException(status_code=400, detail="Invalid CAPTCHA or session expired.")
+            err_msg = parsed_json.get("errormsg")
+            if parsed_json.get("status") is False or err_msg or "Invalid Captcha" in str(parsed_json):
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(err_msg or "Invalid CAPTCHA or session expired."),
+                )
             html_text = str(parsed_json.get("cino_data") or parsed_json.get("html") or "")
         else:
             html_text = raw_text
@@ -349,6 +358,7 @@ async def fetch_cause_list(payload: CauseListRequest):
         "causelist_date": dmy_date,
         "cicri": payload.cicri,
         "fcaptcha_code": payload.captcha_text.strip(),
+        "app_token": payload.app_token,
         "ajax_req": "true",
     }
 
@@ -365,10 +375,17 @@ async def fetch_cause_list(payload: CauseListRequest):
         parsed_json, json_err = _decode_json_payload(raw_text)
         upstream_keys: list[str] = []
         upstream_error: str | None = json_err
+        returned_app_token: str = ""
 
         if parsed_json is not None:
             upstream_keys = list(parsed_json.keys())
-            err_val = parsed_json.get("error") or parsed_json.get("msg") or parsed_json.get("error_msg")
+            returned_app_token = str(parsed_json.get("app_token") or "")
+            err_val = (
+                parsed_json.get("errormsg")
+                or parsed_json.get("error")
+                or parsed_json.get("msg")
+                or parsed_json.get("error_msg")
+            )
             if err_val:
                 upstream_error = str(err_val)
             html_text = str(
@@ -390,6 +407,7 @@ async def fetch_cause_list(payload: CauseListRequest):
             "date": dmy_date,
             "count": len(entries),
             "items": entries,
+            "app_token": returned_app_token,
         }
         if not entries:
             preview = re.sub(
