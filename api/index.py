@@ -1,12 +1,29 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import httpx
+import base64
+import os
 import re
+from typing import Any
+from urllib.parse import urljoin
+
+import httpx
+from bs4 import BeautifulSoup
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+ECOURTS_BASE = os.getenv("ECOURTS_BASE_URL", "https://services.ecourts.gov.in/ecourtindia_v6/").rstrip("/") + "/"
+CAPTCHA_PATH = os.getenv("ECOURTS_CAPTCHA_PATH", "?p=casestatus/getCaptcha")
+CNR_SEARCH_PATH = os.getenv("ECOURTS_CNR_PATH", "?p=cnr_status/searchByCNR")
+CAUSELIST_PATH = os.getenv("ECOURTS_CAUSELIST_PATH", "?p=cause_list/getCauseList")
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+CNR_PATTERN = re.compile(r"^[A-Z0-9]{16}$")
 
 app = FastAPI(title="NyaySetu Court API")
 
-# Replace with your actual Google AI Studio / deployed portal origin
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -18,71 +35,243 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-CNR_PATTERN = re.compile(r"^[A-Z0-9]{16}$")
 
-class CaptchaSolveRequest(BaseModel):
+class CaptchaVerifyRequest(BaseModel):
     cnr: str
-    captcha_text: str
-    session_cookies: dict
-    
+    captcha_text: str = Field(..., min_length=3, max_length=12)
+    session_cookies: dict[str, str] = Field(default_factory=dict)
+
+
+class CauseListRequest(BaseModel):
+    state_code: str
+    dist_code: str
+    court_complex_code: str
+    court_no: str
+    causelist_date: str  # DD-MM-YYYY or YYYY-MM-DD (normalized below)
+    captcha_text: str = Field(..., min_length=3, max_length=12)
+    session_cookies: dict[str, str] = Field(default_factory=dict)
+    cicri: str = "civ"  # "civ" or "cri"
+
+
+def normalize_cnr(cnr: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]", "", cnr).upper()
+    if not CNR_PATTERN.match(clean):
+        raise HTTPException(status_code=400, detail="CNR must be 16 alphanumeric characters.")
+    return clean
+
+
+def normalize_date_dmy(date_str: str) -> str:
+    date_str = date_str.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+        y, m, d = date_str.split("-")
+        return f"{d}-{m}-{y}"
+    if re.match(r"^\d{2}-\d{2}-\d{4}$", date_str):
+        return date_str
+    raise HTTPException(status_code=400, detail="Use YYYY-MM-DD or DD-MM-YYYY for date.")
+
+
+def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        cookies=cookies or {},
+        headers={
+            "User-Agent": USER_AGENT,
+            "Referer": ECOURTS_BASE,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        timeout=httpx.Timeout(20.0, connect=10.0),
+        follow_redirects=True,
+    )
+
+
+def parse_key_value_tables(html: str) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser")
+    details: dict[str, str] = {}
+    history: list[dict[str, str]] = []
+    orders: list[dict[str, str]] = []
+
+    for table in soup.find_all("table"):
+        rows = table.find_all("tr")
+        if not rows:
+            continue
+
+        headers = [th.get_text(" ", strip=True).lower() for th in rows[0].find_all("th")]
+        if any("judge" in h or "hearing" in h or "business" in h for h in headers):
+            for tr in rows[1:]:
+                cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                if cols:
+                    history.append({headers[i] if i < len(headers) else f"col_{i}": c for i, c in enumerate(cols)})
+            continue
+
+        if any("order" in h or "judgment" in h for h in headers):
+            for tr in rows[1:]:
+                tds = tr.find_all("td")
+                if not tds:
+                    continue
+                link = tr.find("a", href=True)
+                orders.append({
+                    "title": " | ".join(td.get_text(" ", strip=True) for td in tds),
+                    "pdf_url": urljoin(ECOURTS_BASE, link["href"]) if link else "",
+                })
+            continue
+
+        for tr in rows:
+            cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+            if len(cells) >= 2 and cells[0]:
+                details[cells[0]] = " ".join(cells[1:])
+
+    return {
+        "details": details,
+        "history": history,
+        "orders": orders,
+    }
+
+
+def parse_cause_list_html(html: str) -> list[dict[str, str]]:
+    soup = BeautifulSoup(html, "html.parser")
+    entries: list[dict[str, str]] = []
+
+    for table in soup.find_all("table"):
+        for tr in table.find_all("tr"):
+            cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(cols) < 2:
+                continue
+            link = tr.find("a", href=True)
+            entries.append({
+                "sr_no": cols[0],
+                "case_info": cols[1],
+                "party_or_advocate": cols[2] if len(cols) > 2 else "",
+                "stage_or_purpose": cols[3] if len(cols) > 3 else "",
+                "order_url": urljoin(ECOURTS_BASE, link["href"]) if link else "",
+            })
+    return entries
+
+
 @app.get("/")
 def root():
     return {"service": "NyaySetu Court API", "health": "/api/health"}
+
 
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
 
+
 @app.get("/api/case/{cnr}/init")
 async def init_case_lookup(cnr: str):
-    """
-    1. Normalize CNR (strip hyphens/spaces).
-    2. Check your Neon/Supabase cache first.
-    3. On cache miss, fetch a fresh eCourts session cookie + CAPTCHA image
-       and return them to the React portal so the user solves it once.
-    """
-    clean_cnr = re.sub(r"[^A-Za-z0-9]", "", cnr).upper()
-    if not CNR_PATTERN.match(clean_cnr):
-        raise HTTPException(status_code=400, detail="CNR must be 16 alphanumeric characters.")
+    clean_cnr = normalize_cnr(cnr)
 
-    # TODO: Query Neon/Supabase table `case_cache` here first.
-    # If found and updated today, return {"cached": True, "data": ...}
+    async with build_client() as client:
+        # Step 1: Prime session cookie
+        await client.get(ECOURTS_BASE)
+        # Step 2: Fetch CAPTCHA image
+        cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
+        if cap_resp.status_code != 200:
+            raise HTTPException(status_code=502, detail="Failed to fetch eCourts CAPTCHA.")
 
-    return {
-        "cached": False,
-        "cnr": clean_cnr,
-        "captcha_image_base64": None,  # Populate from eCourts captcha endpoint
-        "session_cookies": {},         # Forward cookies from httpx.AsyncClient
-    }
+        content_type = cap_resp.headers.get("content-type", "")
+        captcha_b64 = None
+        if "image" in content_type:
+            captcha_b64 = f"data:{content_type.split(';')[0]};base64," + base64.b64encode(cap_resp.content).decode()
+        else:
+            # Some eCourts routes return JSON or HTML containing an <img> data URI / src
+            soup = BeautifulSoup(cap_resp.text, "html.parser")
+            img = soup.find("img")
+            if img and img.get("src"):
+                src = img["src"]
+                captcha_b64 = src if src.startswith("data:") else urljoin(ECOURTS_BASE, src)
+
+        return {
+            "cached": False,
+            "cnr": clean_cnr,
+            "captcha": captcha_b64,
+            "session_cookies": dict(client.cookies),
+        }
+
 
 @app.post("/api/case/verify")
-async def verify_case_lookup(payload: CaptchaSolveRequest):
-    """
-    Submits the user-solved CAPTCHA + session cookies to eCourts,
-    parses the HTML into JSON, saves it to Neon/Supabase, and returns it.
-    """
-    clean_cnr = re.sub(r"[^A-Za-z0-9]", "", payload.cnr).upper()
-    if not CNR_PATTERN.match(clean_cnr):
-        raise HTTPException(status_code=400, detail="Invalid CNR format.")
+async def verify_case_lookup(payload: CaptchaVerifyRequest):
+    clean_cnr = normalize_cnr(payload.cnr)
 
-    # TODO: POST to eCourts with payload.session_cookies and payload.captcha_text
-    # Parse with BeautifulSoup, upsert into `case_cache`, and return JSON.
-    return {
-        "cnr": clean_cnr,
-        "status": "parsed",
-        "next_hearing_date": None,
-        "court_name": None,
-        "parties": None,
+    form_data = {
+        "cino": clean_cnr,
+        "fcaptcha_code": payload.captcha_text.strip(),
+        "ajax_req": "true",
+        "app_token": "",
     }
 
+    async with build_client(payload.session_cookies) as client:
+        resp = await client.post(urljoin(ECOURTS_BASE, CNR_SEARCH_PATH), data=form_data)
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
+
+        raw_text = resp.text
+        html = raw_text
+        if raw_text.lstrip().startswith("{"):
+            data = resp.json()
+            if data.get("status") is False or "Invalid Captcha" in str(data):
+                raise HTTPException(status_code=400, detail="Invalid CAPTCHA or session expired.")
+            html = data.get("cino_data") or data.get("html") or ""
+
+        if "Invalid Captcha" in html or "Captcha Failed" in html:
+            raise HTTPException(status_code=400, detail="Invalid CAPTCHA. Refresh and try again.")
+
+        parsed = parse_key_value_tables(html)
+        return {
+            "cnr": clean_cnr,
+            "session_cookies": dict(client.cookies),
+            "parsed": parsed,
+        }
+
+
+@app.post("/api/causelist/fetch")
+async def fetch_cause_list(payload: CauseListRequest):
+    dmy_date = normalize_date_dmy(payload.causelist_date)
+
+    form_data = {
+        "state_code": payload.state_code,
+        "dist_code": payload.dist_code,
+        "court_complex_code": payload.court_complex_code,
+        "sel_court_no": payload.court_no,
+        "causelist_date": dmy_date,
+        "cicri": payload.cicri,
+        "fcaptcha_code": payload.captcha_text.strip(),
+        "ajax_req": "true",
+    }
+
+    async with build_client(payload.session_cookies) as client:
+        resp = await client.post(urljoin(ECOURTS_BASE, CAUSELIST_PATH), data=form_data)
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
+
+        text = resp.text
+        html = text
+        if text.lstrip().startswith("{"):
+            data = resp.json()
+            html = data.get("cause_list_html") or data.get("html") or ""
+
+        if "Invalid Captcha" in html:
+            raise HTTPException(status_code=400, detail="Invalid CAPTCHA for cause list.")
+
+        entries = parse_cause_list_html(html)
+        return {
+            "court_no": payload.court_no,
+            "date": dmy_date,
+            "count": len(entries),
+            "items": entries,
+        }
+
+
 @app.get("/api/causelist")
-async def get_cause_list(court_code: str, date: str):
-    """
-    Always serve cause lists from your Neon/Supabase table (pre-fetched
-    off-peak via your self-hosted n8n cron workflow or GitHub Actions).
-    """
+async def get_cached_cause_list(
+    court_code: str = Query(..., min_length=2),
+    date: str = Query(..., min_length=8),
+):
+    dmy_date = normalize_date_dmy(date)
+    # Wire this GET endpoint to read from your Neon/Supabase `cause_list_entries` table
+    # populated by your daily n8n / GitHub Actions job so portal reads stay instant.
     return {
         "court_code": court_code,
-        "date": date,
-        "items": []
+        "date": dmy_date,
+        "cached": True,
+        "items": [],
     }
