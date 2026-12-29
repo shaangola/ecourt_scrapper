@@ -12,7 +12,6 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "https://nyay-setu-23pp.vercel.app",
-        "*"  # Tighten to your exact domain once live
     ],
     allow_credentials=True,
     allow_methods=["*"],
