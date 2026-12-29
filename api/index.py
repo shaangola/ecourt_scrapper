@@ -197,7 +197,17 @@ async def _to_data_uri_from_img_src(
         return cleaned, "inline-data-uri"
 
     img_url = clean_ecourts_captcha_url(cleaned)
-    img_resp = await client.get(img_url, headers={"Accept": "image/*,*/*;q=0.8"})
+    try:
+        img_resp = await client.get(
+            img_url,
+            headers={
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Connection": "close",
+            },
+        )
+    except httpx.HTTPError as exc:
+        return None, f"url={img_url} error={type(exc).__name__}: {exc}"
+
     ct = img_resp.headers.get("content-type", "").split(";")[0].strip().lower()
     if img_resp.status_code != 200 or not ct.startswith("image/"):
         return None, f"url={img_url} status={img_resp.status_code} ct={ct}"
@@ -221,11 +231,30 @@ async def init_case_lookup(cnr: str):
     clean_cnr = normalize_cnr(cnr)
 
     async with build_client() as client:
-        await client.get(ECOURTS_BASE)
+        try:
+            await client.get(ECOURTS_BASE)
+            cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
+        except httpx.HTTPError as exc:
+            return {
+                "cached": False,
+                "cnr": clean_cnr,
+                "captcha": None,
+                "blocked_upstream": True,
+                "fallback_portal_url": ECOURTS_BASE,
+                "diag": f"init error={type(exc).__name__}: {exc}",
+                "session_cookies": dict(client.cookies),
+            }
 
-        cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
         if cap_resp.status_code != 200:
-            raise HTTPException(status_code=502, detail="Failed to fetch eCourts CAPTCHA.")
+            return {
+                "cached": False,
+                "cnr": clean_cnr,
+                "captcha": None,
+                "blocked_upstream": True,
+                "fallback_portal_url": ECOURTS_BASE,
+                "diag": f"captcha status={cap_resp.status_code}",
+                "session_cookies": dict(client.cookies),
+            }
 
         content_type = cap_resp.headers.get("content-type", "").lower()
         captcha_uri: str | None = None
@@ -244,15 +273,21 @@ async def init_case_lookup(cnr: str):
                 captcha_uri, diag = await _to_data_uri_from_img_src(client, debug_src)
 
         if not captcha_uri:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Could not resolve CAPTCHA image (raw_src={debug_src!r}, {diag}).",
-            )
+            return {
+                "cached": False,
+                "cnr": clean_cnr,
+                "captcha": None,
+                "blocked_upstream": True,
+                "fallback_portal_url": ECOURTS_BASE,
+                "diag": f"raw_src={debug_src!r}, {diag}",
+                "session_cookies": dict(client.cookies),
+            }
 
         return {
             "cached": False,
             "cnr": clean_cnr,
             "captcha": captcha_uri,
+            "blocked_upstream": False,
             "session_cookies": dict(client.cookies),
         }
 
@@ -269,7 +304,11 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
     }
 
     async with build_client(payload.session_cookies) as client:
-        resp = await client.post(urljoin(ECOURTS_BASE, CNR_SEARCH_PATH), data=form_data)
+        try:
+            resp = await client.post(urljoin(ECOURTS_BASE, CNR_SEARCH_PATH), data=form_data)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream connection error: {exc}")
+
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
 
@@ -308,7 +347,11 @@ async def fetch_cause_list(payload: CauseListRequest):
     }
 
     async with build_client(payload.session_cookies) as client:
-        resp = await client.post(urljoin(ECOURTS_BASE, CAUSELIST_PATH), data=form_data)
+        try:
+            resp = await client.post(urljoin(ECOURTS_BASE, CAUSELIST_PATH), data=form_data)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream connection error: {exc}")
+
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
 
