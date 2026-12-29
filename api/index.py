@@ -1,6 +1,8 @@
 import base64
 import os
 import re
+import html
+import json
 from typing import Any
 from urllib.parse import unquote, urljoin
 
@@ -74,7 +76,13 @@ def normalize_date_dmy(date_str: str) -> str:
 
 
 def clean_ecourts_captcha_url(raw_src: str) -> str:
-    src = unquote(raw_src).strip().strip('"').strip("'").replace("\\", "")
+    src = unquote(html.unescape(raw_src)).strip()
+    # Strip JSON-escaped quotes and backslashes like \" or \\"
+    src = re.sub(r'\\+["\']', "", src)
+    src = src.replace("\\/", "/").replace("\\\\", "/").replace("\\", "")
+    src = src.strip('"').strip("'").strip()
+
+    # Collapse accidental leading "//ecourtindia_v6/" or "//"
     src = re.sub(r"^/{2,}ecourtindia_v6/", "ecourtindia_v6/", src)
     src = re.sub(r"^/{2,}", "/", src)
 
@@ -83,8 +91,6 @@ def clean_ecourts_captcha_url(raw_src: str) -> str:
     if src.startswith("ecourtindia_v6/"):
         return f"https://services.ecourts.gov.in/{src}"
     return urljoin(ECOURTS_BASE, src.lstrip("/"))
-
-
 def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         cookies=cookies or {},
