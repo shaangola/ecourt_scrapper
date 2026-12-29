@@ -1,8 +1,8 @@
 import base64
-import os
-import re
 import html
 import json
+import os
+import re
 from typing import Any
 from urllib.parse import unquote, urljoin
 
@@ -77,12 +77,10 @@ def normalize_date_dmy(date_str: str) -> str:
 
 def clean_ecourts_captcha_url(raw_src: str) -> str:
     src = unquote(html.unescape(raw_src)).strip()
-    # Strip JSON-escaped quotes and backslashes like \" or \\"
     src = re.sub(r'\\+["\']', "", src)
     src = src.replace("\\/", "/").replace("\\\\", "/").replace("\\", "")
     src = src.strip('"').strip("'").strip()
 
-    # Collapse accidental leading "//ecourtindia_v6/" or "//"
     src = re.sub(r"^/{2,}ecourtindia_v6/", "ecourtindia_v6/", src)
     src = re.sub(r"^/{2,}", "/", src)
 
@@ -91,6 +89,28 @@ def clean_ecourts_captcha_url(raw_src: str) -> str:
     if src.startswith("ecourtindia_v6/"):
         return f"https://services.ecourts.gov.in/{src}"
     return urljoin(ECOURTS_BASE, src.lstrip("/"))
+
+
+def _decode_json_fragment(raw: str) -> str:
+    stripped = raw.strip()
+    if not (stripped.startswith("{") or stripped.startswith('"')):
+        return raw
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, str):
+            parsed = json.loads(parsed)
+        if isinstance(parsed, dict):
+            return str(
+                parsed.get("div_captcha")
+                or parsed.get("captcha_html")
+                or parsed.get("html")
+                or ""
+            )
+    except Exception:
+        pass
+    return raw
+
+
 def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         cookies=cookies or {},
@@ -104,8 +124,8 @@ def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
     )
 
 
-def parse_key_value_tables(html: str) -> dict[str, Any]:
-    soup = BeautifulSoup(html, "html.parser")
+def parse_key_value_tables(html_text: str) -> dict[str, Any]:
+    soup = BeautifulSoup(html_text, "html.parser")
     details: dict[str, str] = {}
     history: list[dict[str, str]] = []
     orders: list[dict[str, str]] = []
@@ -149,8 +169,8 @@ def parse_key_value_tables(html: str) -> dict[str, Any]:
     }
 
 
-def parse_cause_list_html(html: str) -> list[dict[str, str]]:
-    soup = BeautifulSoup(html, "html.parser")
+def parse_cause_list_html(html_text: str) -> list[dict[str, str]]:
+    soup = BeautifulSoup(html_text, "html.parser")
     entries: list[dict[str, str]] = []
 
     for table in soup.find_all("table"):
@@ -169,22 +189,21 @@ def parse_cause_list_html(html: str) -> list[dict[str, str]]:
     return entries
 
 
-async def _to_data_uri_from_img_src(client: httpx.AsyncClient, raw_src: str) -> str | None:
+async def _to_data_uri_from_img_src(
+    client: httpx.AsyncClient, raw_src: str
+) -> tuple[str | None, str]:
     cleaned = raw_src.strip().strip('"').strip("'").replace("\\", "")
     if cleaned.startswith("data:image/"):
-        return cleaned
+        return cleaned, "inline-data-uri"
 
     img_url = clean_ecourts_captcha_url(cleaned)
     img_resp = await client.get(img_url, headers={"Accept": "image/*,*/*;q=0.8"})
-    if img_resp.status_code != 200:
-        return None
-
-    ct = img_resp.headers.get("content-type", "image/png").split(";")[0].strip()
-    if not ct.startswith("image/"):
-        return None
+    ct = img_resp.headers.get("content-type", "").split(";")[0].strip().lower()
+    if img_resp.status_code != 200 or not ct.startswith("image/"):
+        return None, f"url={img_url} status={img_resp.status_code} ct={ct}"
 
     b64 = base64.b64encode(img_resp.content).decode()
-    return f"data:{ct};base64,{b64}"
+    return f"data:{ct};base64,{b64}", "ok"
 
 
 @app.get("/")
@@ -202,10 +221,8 @@ async def init_case_lookup(cnr: str):
     clean_cnr = normalize_cnr(cnr)
 
     async with build_client() as client:
-        # Step 1: Prime session cookie
         await client.get(ECOURTS_BASE)
 
-        # Step 2: Fetch CAPTCHA endpoint
         cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
         if cap_resp.status_code != 200:
             raise HTTPException(status_code=502, detail="Failed to fetch eCourts CAPTCHA.")
@@ -213,31 +230,23 @@ async def init_case_lookup(cnr: str):
         content_type = cap_resp.headers.get("content-type", "").lower()
         captcha_uri: str | None = None
         debug_src: str | None = None
+        diag = ""
 
         if "image/" in content_type:
             ct = content_type.split(";")[0].strip()
             captcha_uri = f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode()
         else:
-            html_fragment = cap_resp.text
-            if html_fragment.lstrip().startswith("{"):
-                data = cap_resp.json()
-                html_fragment = str(
-                    data.get("div_captcha")
-                    or data.get("captcha_html")
-                    or data.get("html")
-                    or ""
-                )
-
+            html_fragment = _decode_json_fragment(cap_resp.text)
             soup = BeautifulSoup(html_fragment, "html.parser")
             img = soup.find("img")
             if img and img.get("src"):
                 debug_src = img["src"]
-                captcha_uri = await _to_data_uri_from_img_src(client, debug_src)
+                captcha_uri, diag = await _to_data_uri_from_img_src(client, debug_src)
 
         if not captcha_uri:
             raise HTTPException(
                 status_code=502,
-                detail=f"Could not resolve CAPTCHA image (raw_src={debug_src!r}).",
+                detail=f"Could not resolve CAPTCHA image (raw_src={debug_src!r}, {diag}).",
             )
 
         return {
@@ -265,17 +274,17 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
             raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
 
         raw_text = resp.text
-        html = raw_text
+        html_text = raw_text
         if raw_text.lstrip().startswith("{"):
             data = resp.json()
             if data.get("status") is False or "Invalid Captcha" in str(data):
                 raise HTTPException(status_code=400, detail="Invalid CAPTCHA or session expired.")
-            html = data.get("cino_data") or data.get("html") or ""
+            html_text = data.get("cino_data") or data.get("html") or ""
 
-        if "Invalid Captcha" in html or "Captcha Failed" in html:
+        if "Invalid Captcha" in html_text or "Captcha Failed" in html_text:
             raise HTTPException(status_code=400, detail="Invalid CAPTCHA. Refresh and try again.")
 
-        parsed = parse_key_value_tables(html)
+        parsed = parse_key_value_tables(html_text)
         return {
             "cnr": clean_cnr,
             "session_cookies": dict(client.cookies),
@@ -304,15 +313,15 @@ async def fetch_cause_list(payload: CauseListRequest):
             raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
 
         text = resp.text
-        html = text
+        html_text = text
         if text.lstrip().startswith("{"):
             data = resp.json()
-            html = data.get("cause_list_html") or data.get("html") or ""
+            html_text = data.get("cause_list_html") or data.get("html") or ""
 
-        if "Invalid Captcha" in html:
+        if "Invalid Captcha" in html_text:
             raise HTTPException(status_code=400, detail="Invalid CAPTCHA for cause list.")
 
-        entries = parse_cause_list_html(html)
+        entries = parse_cause_list_html(html_text)
         return {
             "court_no": payload.court_no,
             "date": dmy_date,
