@@ -25,6 +25,10 @@ class CaptchaSolveRequest(BaseModel):
     cnr: str
     captcha_text: str
     session_cookies: dict
+    
+@app.get("/")
+def root():
+    return {"service": "NyaySetu Court API", "health": "/api/health"}
 
 @app.get("/api/health")
 def health():
