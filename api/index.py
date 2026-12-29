@@ -2,7 +2,7 @@ import base64
 import os
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
@@ -10,7 +10,10 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-ECOURTS_BASE = os.getenv("ECOURTS_BASE_URL", "https://services.ecourts.gov.in/ecourtindia_v6/").rstrip("/") + "/"
+ECOURTS_BASE = (
+    os.getenv("ECOURTS_BASE_URL", "https://services.ecourts.gov.in/ecourtindia_v6/").rstrip("/")
+    + "/"
+)
 CAPTCHA_PATH = os.getenv("ECOURTS_CAPTCHA_PATH", "?p=casestatus/getCaptcha")
 CNR_SEARCH_PATH = os.getenv("ECOURTS_CNR_PATH", "?p=cnr_status/searchByCNR")
 CAUSELIST_PATH = os.getenv("ECOURTS_CAUSELIST_PATH", "?p=cause_list/getCauseList")
@@ -70,6 +73,18 @@ def normalize_date_dmy(date_str: str) -> str:
     raise HTTPException(status_code=400, detail="Use YYYY-MM-DD or DD-MM-YYYY for date.")
 
 
+def clean_ecourts_captcha_url(raw_src: str) -> str:
+    src = unquote(raw_src).strip().strip('"').strip("'").replace("\\", "")
+    src = re.sub(r"^/{2,}ecourtindia_v6/", "ecourtindia_v6/", src)
+    src = re.sub(r"^/{2,}", "/", src)
+
+    if src.startswith("http://") or src.startswith("https://"):
+        return src
+    if src.startswith("ecourtindia_v6/"):
+        return f"https://services.ecourts.gov.in/{src}"
+    return urljoin(ECOURTS_BASE, src.lstrip("/"))
+
+
 def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         cookies=cookies or {},
@@ -99,7 +114,9 @@ def parse_key_value_tables(html: str) -> dict[str, Any]:
             for tr in rows[1:]:
                 cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
                 if cols:
-                    history.append({headers[i] if i < len(headers) else f"col_{i}": c for i, c in enumerate(cols)})
+                    history.append(
+                        {headers[i] if i < len(headers) else f"col_{i}": c for i, c in enumerate(cols)}
+                    )
             continue
 
         if any("order" in h or "judgment" in h for h in headers):
@@ -146,6 +163,24 @@ def parse_cause_list_html(html: str) -> list[dict[str, str]]:
     return entries
 
 
+async def _to_data_uri_from_img_src(client: httpx.AsyncClient, raw_src: str) -> str | None:
+    cleaned = raw_src.strip().strip('"').strip("'").replace("\\", "")
+    if cleaned.startswith("data:image/"):
+        return cleaned
+
+    img_url = clean_ecourts_captcha_url(cleaned)
+    img_resp = await client.get(img_url, headers={"Accept": "image/*,*/*;q=0.8"})
+    if img_resp.status_code != 200:
+        return None
+
+    ct = img_resp.headers.get("content-type", "image/png").split(";")[0].strip()
+    if not ct.startswith("image/"):
+        return None
+
+    b64 = base64.b64encode(img_resp.content).decode()
+    return f"data:{ct};base64,{b64}"
+
+
 @app.get("/")
 def root():
     return {"service": "NyaySetu Court API", "health": "/api/health"}
@@ -163,27 +198,46 @@ async def init_case_lookup(cnr: str):
     async with build_client() as client:
         # Step 1: Prime session cookie
         await client.get(ECOURTS_BASE)
-        # Step 2: Fetch CAPTCHA image
+
+        # Step 2: Fetch CAPTCHA endpoint
         cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
         if cap_resp.status_code != 200:
             raise HTTPException(status_code=502, detail="Failed to fetch eCourts CAPTCHA.")
 
-        content_type = cap_resp.headers.get("content-type", "")
-        captcha_b64 = None
-        if "image" in content_type:
-            captcha_b64 = f"data:{content_type.split(';')[0]};base64," + base64.b64encode(cap_resp.content).decode()
+        content_type = cap_resp.headers.get("content-type", "").lower()
+        captcha_uri: str | None = None
+        debug_src: str | None = None
+
+        if "image/" in content_type:
+            ct = content_type.split(";")[0].strip()
+            captcha_uri = f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode()
         else:
-            # Some eCourts routes return JSON or HTML containing an <img> data URI / src
-            soup = BeautifulSoup(cap_resp.text, "html.parser")
+            html_fragment = cap_resp.text
+            if html_fragment.lstrip().startswith("{"):
+                data = cap_resp.json()
+                html_fragment = str(
+                    data.get("div_captcha")
+                    or data.get("captcha_html")
+                    or data.get("html")
+                    or ""
+                )
+
+            soup = BeautifulSoup(html_fragment, "html.parser")
             img = soup.find("img")
             if img and img.get("src"):
-                src = img["src"]
-                captcha_b64 = src if src.startswith("data:") else urljoin(ECOURTS_BASE, src)
+                debug_src = img["src"]
+                captcha_uri = await _to_data_uri_from_img_src(client, debug_src)
+
+        if not captcha_uri:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not resolve CAPTCHA image (raw_src={debug_src!r}).",
+            )
 
         return {
             "cached": False,
             "cnr": clean_cnr,
-            "captcha": captcha_b64,
+            "captcha": captcha_uri,
             "session_cookies": dict(client.cookies),
         }
 
@@ -267,8 +321,6 @@ async def get_cached_cause_list(
     date: str = Query(..., min_length=8),
 ):
     dmy_date = normalize_date_dmy(date)
-    # Wire this GET endpoint to read from your Neon/Supabase `cause_list_entries` table
-    # populated by your daily n8n / GitHub Actions job so portal reads stay instant.
     return {
         "court_code": court_code,
         "date": dmy_date,
