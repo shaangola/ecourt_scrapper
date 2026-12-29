@@ -18,7 +18,7 @@ ECOURTS_BASE = (
 )
 CAPTCHA_PATH = os.getenv("ECOURTS_CAPTCHA_PATH", "?p=casestatus/getCaptcha")
 CNR_SEARCH_PATH = os.getenv("ECOURTS_CNR_PATH", "?p=cnr_status/searchByCNR")
-CAUSELIST_PATH = os.getenv("ECOURTS_CAUSELIST_PATH", "?p=cause_list/getCauseList")
+CAUSELIST_PATH = os.getenv("ECOURTS_CAUSELIST_PATH", "?p=cause_list/submitCauseList")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -52,12 +52,15 @@ class CauseListRequest(BaseModel):
     state_code: str
     dist_code: str
     court_complex_code: str
-    court_no: str
+    court_no: str  # e.g. "3^44" or "3%5E44"
     causelist_date: str  # DD-MM-YYYY or YYYY-MM-DD (normalized below)
     captcha_text: str = Field(..., min_length=3, max_length=12)
     session_cookies: dict[str, str] = Field(default_factory=dict)
     app_token: str = ""
     cicri: str = "civ"  # "civ" or "cri"
+    court_name_txt: str = ""
+    est_code: str = ""
+    selprevdays: str = "0"
 
 
 def normalize_cnr(cnr: str) -> str:
@@ -349,17 +352,21 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
 @app.post("/api/causelist/fetch")
 async def fetch_cause_list(payload: CauseListRequest):
     dmy_date = normalize_date_dmy(payload.causelist_date)
+    court_no_raw = unquote(payload.court_no.strip())
 
     form_data = {
+        "CL_court_no": court_no_raw,
+        "causelist_date": dmy_date,
+        "cause_list_captcha_code": payload.captcha_text.strip(),
+        "court_name_txt": payload.court_name_txt,
         "state_code": payload.state_code,
         "dist_code": payload.dist_code,
         "court_complex_code": payload.court_complex_code,
-        "sel_court_no": payload.court_no,
-        "causelist_date": dmy_date,
+        "est_code": payload.est_code,
         "cicri": payload.cicri,
-        "fcaptcha_code": payload.captcha_text.strip(),
-        "app_token": payload.app_token,
+        "selprevdays": payload.selprevdays,
         "ajax_req": "true",
+        "app_token": payload.app_token,
     }
 
     async with build_client(payload.session_cookies) as client:
@@ -402,6 +409,16 @@ async def fetch_cause_list(payload: CauseListRequest):
             raise HTTPException(status_code=400, detail="Invalid CAPTCHA for cause list.")
 
         entries = parse_cause_list_html(html_text)
+        if upstream_error and not entries:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "eCourts rejected the cause list request.",
+                    "upstream_error": upstream_error,
+                    "app_token": returned_app_token,
+                },
+            )
+
         response: dict[str, Any] = {
             "court_no": payload.court_no,
             "date": dmy_date,
