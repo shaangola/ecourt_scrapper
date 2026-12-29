@@ -84,31 +84,24 @@ def clean_ecourts_captcha_url(raw_src: str) -> str:
     if src.startswith("http://") or src.startswith("https://"):
         return src
 
-    # Normalize leading slashes and remove any duplicate app prefix
     src = re.sub(r"^/+", "", src)
     src = re.sub(r"^(?:ecourtindia_v6/)+", "", src)
-
     return urljoin(ECOURTS_BASE, src)
 
 
-def _decode_json_fragment(raw: str) -> str:
+def _decode_json_payload(raw: str) -> tuple[dict[str, Any] | None, str | None]:
     stripped = raw.strip()
     if not (stripped.startswith("{") or stripped.startswith('"')):
-        return raw
+        return None, None
     try:
         parsed = json.loads(stripped)
         if isinstance(parsed, str):
             parsed = json.loads(parsed)
         if isinstance(parsed, dict):
-            return str(
-                parsed.get("div_captcha")
-                or parsed.get("captcha_html")
-                or parsed.get("html")
-                or ""
-            )
-    except Exception:
-        pass
-    return raw
+            return parsed, None
+    except Exception as exc:
+        return None, f"json_parse_error: {exc}"
+    return None, None
 
 
 def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
@@ -173,19 +166,21 @@ def parse_cause_list_html(html_text: str) -> list[dict[str, str]]:
     soup = BeautifulSoup(html_text, "html.parser")
     entries: list[dict[str, str]] = []
 
-    for table in soup.find_all("table"):
-        for tr in table.find_all("tr"):
-            cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
-            if len(cols) < 2:
-                continue
-            link = tr.find("a", href=True)
-            entries.append({
-                "sr_no": cols[0],
-                "case_info": cols[1],
-                "party_or_advocate": cols[2] if len(cols) > 2 else "",
-                "stage_or_purpose": cols[3] if len(cols) > 3 else "",
-                "order_url": urljoin(ECOURTS_BASE, link["href"]) if link else "",
-            })
+    for tr in soup.find_all("tr"):
+        cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+        if len(cols) < 2:
+            continue
+        # Skip pure header/banner rows
+        if cols[0].lower() in {"sr no", "sr. no.", "s.no", "serial no"}:
+            continue
+        link = tr.find("a", href=True)
+        entries.append({
+            "sr_no": cols[0],
+            "case_info": cols[1],
+            "party_or_advocate": cols[2] if len(cols) > 2 else "",
+            "stage_or_purpose": cols[3] if len(cols) > 3 else "",
+            "order_url": urljoin(ECOURTS_BASE, link["href"]) if link else "",
+        })
     return entries
 
 
@@ -265,7 +260,17 @@ async def init_case_lookup(cnr: str):
             ct = content_type.split(";")[0].strip()
             captcha_uri = f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode()
         else:
-            html_fragment = _decode_json_fragment(cap_resp.text)
+            parsed_json, _ = _decode_json_payload(cap_resp.text)
+            html_fragment = (
+                str(
+                    parsed_json.get("div_captcha")
+                    or parsed_json.get("captcha_html")
+                    or parsed_json.get("html")
+                    or ""
+                )
+                if parsed_json
+                else cap_resp.text
+            )
             soup = BeautifulSoup(html_fragment, "html.parser")
             img = soup.find("img")
             if img and img.get("src"):
@@ -313,12 +318,13 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
             raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
 
         raw_text = resp.text
-        html_text = raw_text
-        if raw_text.lstrip().startswith("{"):
-            data = resp.json()
-            if data.get("status") is False or "Invalid Captcha" in str(data):
+        parsed_json, _ = _decode_json_payload(raw_text)
+        if parsed_json is not None:
+            if parsed_json.get("status") is False or "Invalid Captcha" in str(parsed_json):
                 raise HTTPException(status_code=400, detail="Invalid CAPTCHA or session expired.")
-            html_text = data.get("cino_data") or data.get("html") or ""
+            html_text = str(parsed_json.get("cino_data") or parsed_json.get("html") or "")
+        else:
+            html_text = raw_text
 
         if "Invalid Captcha" in html_text or "Captcha Failed" in html_text:
             raise HTTPException(status_code=400, detail="Invalid CAPTCHA. Refresh and try again.")
@@ -355,22 +361,47 @@ async def fetch_cause_list(payload: CauseListRequest):
         if resp.status_code != 200:
             raise HTTPException(status_code=502, detail=f"Upstream error: {resp.status_code}")
 
-        text = resp.text
-        html_text = text
-        if text.lstrip().startswith("{"):
-            data = resp.json()
-            html_text = data.get("cause_list_html") or data.get("html") or ""
+        raw_text = resp.text
+        parsed_json, json_err = _decode_json_payload(raw_text)
+        upstream_keys: list[str] = []
+        upstream_error: str | None = json_err
 
-        if "Invalid Captcha" in html_text:
+        if parsed_json is not None:
+            upstream_keys = list(parsed_json.keys())
+            err_val = parsed_json.get("error") or parsed_json.get("msg") or parsed_json.get("error_msg")
+            if err_val:
+                upstream_error = str(err_val)
+            html_text = str(
+                parsed_json.get("cause_list_html")
+                or parsed_json.get("casetype_list")
+                or parsed_json.get("html")
+                or parsed_json.get("data")
+                or ""
+            )
+        else:
+            html_text = raw_text
+
+        if "Invalid Captcha" in html_text or "Captcha Failed" in html_text:
             raise HTTPException(status_code=400, detail="Invalid CAPTCHA for cause list.")
 
         entries = parse_cause_list_html(html_text)
-        return {
+        response: dict[str, Any] = {
             "court_no": payload.court_no,
             "date": dmy_date,
             "count": len(entries),
             "items": entries,
         }
+        if not entries:
+            preview = re.sub(
+                r"\s+", " ", BeautifulSoup(html_text, "html.parser").get_text(" ", strip=True)
+            )[:300]
+            response["diag"] = {
+                "upstream_status": resp.status_code,
+                "upstream_keys": upstream_keys,
+                "upstream_error": upstream_error,
+                "text_preview": preview,
+            }
+        return response
 
 
 @app.get("/api/causelist")
