@@ -81,14 +81,14 @@ def clean_ecourts_captcha_url(raw_src: str) -> str:
     src = src.replace("\\/", "/").replace("\\\\", "/").replace("\\", "")
     src = src.strip('"').strip("'").strip()
 
-    src = re.sub(r"^/{2,}ecourtindia_v6/", "ecourtindia_v6/", src)
-    src = re.sub(r"^/{2,}", "/", src)
-
     if src.startswith("http://") or src.startswith("https://"):
         return src
-    if src.startswith("ecourtindia_v6/"):
-        return f"https://services.ecourts.gov.in/{src}"
-    return urljoin(ECOURTS_BASE, src.lstrip("/"))
+
+    # Normalize leading slashes and remove any duplicate app prefix
+    src = re.sub(r"^/+", "", src)
+    src = re.sub(r"^(?:ecourtindia_v6/)+", "", src)
+
+    return urljoin(ECOURTS_BASE, src)
 
 
 def _decode_json_fragment(raw: str) -> str:
