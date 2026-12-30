@@ -19,6 +19,7 @@ ECOURTS_BASE = (
 CAPTCHA_PATH = os.getenv("ECOURTS_CAPTCHA_PATH", "?p=casestatus/getCaptcha")
 CNR_SEARCH_PATH = os.getenv("ECOURTS_CNR_PATH", "?p=cnr_status/searchByCNR")
 CAUSELIST_PATH = os.getenv("ECOURTS_CAUSELIST_PATH", "?p=cause_list/submitCauseList")
+CAUSELIST_PAGE_PATH = os.getenv("ECOURTS_CAUSELIST_PAGE_PATH", "?p=cause_list/")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -115,7 +116,6 @@ def build_client(cookies: dict[str, str] | None = None) -> httpx.AsyncClient:
         headers={
             "User-Agent": USER_AGENT,
             "Referer": ECOURTS_BASE,
-            "X-Requested-With": "XMLHttpRequest",
         },
         timeout=httpx.Timeout(20.0, connect=10.0),
         follow_redirects=True,
@@ -217,29 +217,46 @@ async def _to_data_uri_from_img_src(
 
 async def _fetch_ecourts_captcha(
     client: httpx.AsyncClient,
+    referer: str = ECOURTS_BASE,
 ) -> tuple[str | None, str, str | None, str]:
-    """POSTs to eCourts getCaptcha first (returns app_token + HTML), falling back to GET."""
+    """POSTs to eCourts getCaptcha first; falls back to GET if POST fails or returns errormsg."""
+    captcha_url = urljoin(ECOURTS_BASE, CAPTCHA_PATH)
+    ajax_headers = {
+        "Origin": ECOURTS_BASE.rstrip("/"),
+        "Referer": referer,
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+    }
+
     cap_resp = None
     mode = "post"
     post_err = ""
     try:
         cap_resp = await client.post(
-            urljoin(ECOURTS_BASE, CAPTCHA_PATH),
+            captcha_url,
             data={"ajax_req": "true", "app_token": ""},
+            headers=ajax_headers,
         )
     except httpx.HTTPError as exc:
         post_err = f"{type(exc).__name__}: {exc}"
         cap_resp = None
 
-    if cap_resp is None or cap_resp.status_code != 200:
+    def _has_errormsg(resp: httpx.Response | None) -> bool:
+        if resp is None or resp.status_code != 200:
+            return True
+        parsed, _ = _decode_json_payload(resp.text)
+        return bool(parsed and parsed.get("errormsg"))
+
+    if _has_errormsg(cap_resp):
         mode = "get"
         try:
-            cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
+            cap_resp = await client.get(captcha_url, headers=ajax_headers)
         except httpx.HTTPError as exc:
             return None, "", None, f"post_err={post_err!r} get_err={type(exc).__name__}: {exc}"
 
-    if cap_resp.status_code != 200:
-        return None, "", None, f"mode={mode} status={cap_resp.status_code}"
+    if cap_resp is None or cap_resp.status_code != 200:
+        status = cap_resp.status_code if cap_resp else "none"
+        return None, "", None, f"mode={mode} post_err={post_err!r} status={status}"
 
     content_type = cap_resp.headers.get("content-type", "").lower()
     app_token = ""
@@ -254,11 +271,7 @@ async def _fetch_ecourts_captcha(
     parsed_json, json_err = _decode_json_payload(raw_body)
     if parsed_json:
         keys = list(parsed_json.keys())
-        app_token = str(
-            parsed_json.get("app_token")
-            or parsed_json.get("token")
-            or ""
-        ).strip()
+        app_token = str(parsed_json.get("app_token") or parsed_json.get("token") or "").strip()
         html_fragment = str(
             parsed_json.get("div_captcha")
             or parsed_json.get("captcha_html")
@@ -314,8 +327,10 @@ def health():
 @app.get("/api/causelist/init")
 async def init_causelist_lookup():
     async with build_client() as client:
+        causelist_referer = urljoin(ECOURTS_BASE, CAUSELIST_PAGE_PATH)
         try:
             await client.get(ECOURTS_BASE)
+            await client.get(causelist_referer, headers={"Referer": ECOURTS_BASE})
         except httpx.HTTPError as exc:
             return {
                 "cached": False,
@@ -327,7 +342,9 @@ async def init_causelist_lookup():
                 "session_cookies": dict(client.cookies),
             }
 
-        captcha_uri, app_token, debug_src, diag = await _fetch_ecourts_captcha(client)
+        captcha_uri, app_token, debug_src, diag = await _fetch_ecourts_captcha(
+            client, referer=causelist_referer
+        )
         if not captcha_uri:
             return {
                 "cached": False,
@@ -403,7 +420,14 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
 
     async with build_client(payload.session_cookies) as client:
         try:
-            resp = await client.post(urljoin(ECOURTS_BASE, CNR_SEARCH_PATH), data=form_data)
+            resp = await client.post(
+                urljoin(ECOURTS_BASE, CNR_SEARCH_PATH),
+                data=form_data,
+                headers={
+                    "Origin": ECOURTS_BASE.rstrip("/"),
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Upstream connection error: {exc}")
 
@@ -462,7 +486,15 @@ async def fetch_cause_list(payload: CauseListRequest):
 
     async with build_client(payload.session_cookies) as client:
         try:
-            resp = await client.post(urljoin(ECOURTS_BASE, CAUSELIST_PATH), data=form_data)
+            resp = await client.post(
+                urljoin(ECOURTS_BASE, CAUSELIST_PATH),
+                data=form_data,
+                headers={
+                    "Origin": ECOURTS_BASE.rstrip("/"),
+                    "Referer": urljoin(ECOURTS_BASE, CAUSELIST_PAGE_PATH),
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Upstream connection error: {exc}")
 
