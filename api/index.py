@@ -53,7 +53,7 @@ class CauseListRequest(BaseModel):
     state_code: str
     dist_code: str
     court_complex_code: str
-    court_no: str  # e.g. "3^44" or "3%5E44"
+    court_no: str  # e.g. "3^47" or "3%5E47"
     causelist_date: str  # DD-MM-YYYY or YYYY-MM-DD (normalized below)
     captcha_text: str = Field(..., min_length=3, max_length=12)
     session_cookies: dict[str, str] = Field(default_factory=dict)
@@ -213,6 +213,29 @@ async def _to_data_uri_from_img_src(
 
     b64 = base64.b64encode(img_resp.content).decode()
     return f"data:{ct};base64,{b64}", "ok"
+
+
+async def _extract_captcha_from_div_html(
+    client: httpx.AsyncClient, div_html: str
+) -> str | None:
+    if not div_html:
+        return None
+    soup = BeautifulSoup(div_html, "html.parser")
+    img = soup.find("img")
+    if img and img.get("src"):
+        uri, _ = await _to_data_uri_from_img_src(client, str(img["src"]))
+        if uri:
+            return uri
+    img_match = re.search(
+        r'((?:/?ecourtindia_v6/)?vendor/securimage/securimage_show\.php\?[^"\'\\s<>]+)',
+        div_html,
+        re.I,
+    )
+    if img_match:
+        uri, _ = await _to_data_uri_from_img_src(client, img_match.group(1))
+        if uri:
+            return uri
+    return None
 
 
 async def _fetch_ecourts_captcha(
@@ -468,6 +491,9 @@ async def fetch_cause_list(payload: CauseListRequest):
 
     dmy_date = normalize_date_dmy(payload.causelist_date)
     court_no_raw = unquote(payload.court_no.strip())
+    est_code = payload.est_code.strip()
+    if (not est_code or not est_code.isdigit()) and "^" in court_no_raw:
+        est_code = court_no_raw.split("^", 1)[0]
 
     form_data = {
         "CL_court_no": court_no_raw,
@@ -477,7 +503,7 @@ async def fetch_cause_list(payload: CauseListRequest):
         "state_code": payload.state_code,
         "dist_code": payload.dist_code,
         "court_complex_code": payload.court_complex_code,
-        "est_code": payload.est_code,
+        "est_code": est_code,
         "cicri": payload.cicri,
         "selprevdays": payload.selprevdays,
         "ajax_req": "true",
@@ -506,6 +532,7 @@ async def fetch_cause_list(payload: CauseListRequest):
         upstream_keys: list[str] = []
         upstream_error: str | None = json_err
         returned_app_token: str = ""
+        next_captcha_uri: str | None = None
 
         if parsed_json is not None:
             upstream_keys = list(parsed_json.keys())
@@ -519,12 +546,16 @@ async def fetch_cause_list(payload: CauseListRequest):
             if err_val:
                 upstream_error = str(err_val)
             html_text = str(
-                parsed_json.get("cause_list_html")
+                parsed_json.get("case_data")
+                or parsed_json.get("cause_list_html")
                 or parsed_json.get("casetype_list")
                 or parsed_json.get("html")
                 or parsed_json.get("data")
                 or ""
             )
+            div_captcha_html = str(parsed_json.get("div_captcha") or "")
+            if div_captcha_html:
+                next_captcha_uri = await _extract_captcha_from_div_html(client, div_captcha_html)
         else:
             html_text = raw_text
 
@@ -532,13 +563,20 @@ async def fetch_cause_list(payload: CauseListRequest):
             raise HTTPException(status_code=400, detail="Invalid CAPTCHA for cause list.")
 
         entries = parse_cause_list_html(html_text)
-        if upstream_error and not entries:
+        preview = re.sub(
+            r"\s+", " ", BeautifulSoup(html_text, "html.parser").get_text(" ", strip=True)
+        )[:300]
+        no_record = "record not found" in preview.lower()
+
+        if upstream_error and not entries and not no_record:
             raise HTTPException(
                 status_code=400,
                 detail={
                     "message": "eCourts rejected the cause list request.",
                     "upstream_error": upstream_error,
                     "app_token": returned_app_token,
+                    "next_captcha": next_captcha_uri,
+                    "session_cookies": dict(client.cookies),
                 },
             )
 
@@ -547,12 +585,13 @@ async def fetch_cause_list(payload: CauseListRequest):
             "date": dmy_date,
             "count": len(entries),
             "items": entries,
+            "no_record": no_record,
+            "status_message": preview if no_record else "",
             "app_token": returned_app_token,
+            "next_captcha": next_captcha_uri,
+            "session_cookies": dict(client.cookies),
         }
         if not entries:
-            preview = re.sub(
-                r"\s+", " ", BeautifulSoup(html_text, "html.parser").get_text(" ", strip=True)
-            )[:300]
             response["diag"] = {
                 "upstream_status": resp.status_code,
                 "upstream_keys": upstream_keys,
