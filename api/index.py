@@ -220,51 +220,85 @@ async def _fetch_ecourts_captcha(
 ) -> tuple[str | None, str, str | None, str]:
     """POSTs to eCourts getCaptcha first (returns app_token + HTML), falling back to GET."""
     cap_resp = None
+    mode = "post"
+    post_err = ""
     try:
         cap_resp = await client.post(
             urljoin(ECOURTS_BASE, CAPTCHA_PATH),
             data={"ajax_req": "true", "app_token": ""},
         )
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        post_err = f"{type(exc).__name__}: {exc}"
         cap_resp = None
 
     if cap_resp is None or cap_resp.status_code != 200:
+        mode = "get"
         try:
             cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
         except httpx.HTTPError as exc:
-            return None, "", None, f"captcha_fetch_error={type(exc).__name__}: {exc}"
+            return None, "", None, f"post_err={post_err!r} get_err={type(exc).__name__}: {exc}"
 
     if cap_resp.status_code != 200:
-        return None, "", None, f"captcha status={cap_resp.status_code}"
+        return None, "", None, f"mode={mode} status={cap_resp.status_code}"
 
     content_type = cap_resp.headers.get("content-type", "").lower()
     app_token = ""
     debug_src: str | None = None
+    keys: list[str] = []
 
     if "image/" in content_type:
         ct = content_type.split(";")[0].strip()
-        return f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode(), "", None, "ok"
+        return f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode(), "", None, f"mode={mode} ok"
 
-    parsed_json, _ = _decode_json_payload(cap_resp.text)
+    raw_body = cap_resp.text
+    parsed_json, json_err = _decode_json_payload(raw_body)
     if parsed_json:
-        app_token = str(parsed_json.get("app_token") or "").strip()
+        keys = list(parsed_json.keys())
+        app_token = str(
+            parsed_json.get("app_token")
+            or parsed_json.get("token")
+            or ""
+        ).strip()
         html_fragment = str(
             parsed_json.get("div_captcha")
             or parsed_json.get("captcha_html")
+            or parsed_json.get("captcha")
             or parsed_json.get("html")
+            or parsed_json.get("data")
             or ""
         )
     else:
-        html_fragment = cap_resp.text
+        html_fragment = raw_body
+        token_match = re.search(
+            r'app_token["\']?\s*[:=]\s*["\']?([a-f0-9]{16,64})', raw_body, re.I
+        )
+        if token_match:
+            app_token = token_match.group(1)
 
     soup = BeautifulSoup(html_fragment, "html.parser")
     img = soup.find("img")
     if img and img.get("src"):
         debug_src = str(img["src"])
         captcha_uri, diag = await _to_data_uri_from_img_src(client, debug_src)
-        return captcha_uri, app_token, debug_src, diag
+        return captcha_uri, app_token, debug_src, f"mode={mode} {diag}"
 
-    return None, app_token, debug_src, "no_img_in_captcha_response"
+    img_match = re.search(
+        r'((?:/?ecourtindia_v6/)?vendor/securimage/securimage_show\.php\?[^"\'\\s<>]+)',
+        html_fragment,
+        re.I,
+    )
+    if img_match:
+        debug_src = img_match.group(1)
+        captcha_uri, diag = await _to_data_uri_from_img_src(client, debug_src)
+        return captcha_uri, app_token, debug_src, f"mode={mode} regex {diag}"
+
+    snippet = re.sub(r"\s+", " ", raw_body)[:220]
+    return (
+        None,
+        app_token,
+        debug_src,
+        f"mode={mode} ct={content_type} keys={keys} json_err={json_err} body={snippet!r}",
+    )
 
 
 @app.get("/")
