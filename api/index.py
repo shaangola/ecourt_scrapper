@@ -21,6 +21,10 @@ CNR_SEARCH_PATH = os.getenv("ECOURTS_CNR_PATH", "?p=cnr_status/searchByCNR")
 CAUSELIST_PATH = os.getenv("ECOURTS_CAUSELIST_PATH", "?p=cause_list/submitCauseList")
 CAUSELIST_PAGE_PATH = os.getenv("ECOURTS_CAUSELIST_PAGE_PATH", "?p=cause_list/")
 
+ECOURTS_DELIMETER_NAME = os.getenv("ECOURTS_DELIMETER_NAME", "delimeter")
+ECOURTS_EXTRA_HEADER_NAME = os.getenv("ECOURTS_EXTRA_HEADER_NAME", "eyuriyr756")
+ECOURTS_DELIMETER_VALUE = os.getenv("ECOURTS_DELIMETER_VALUE", "zuiertet46")
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -53,7 +57,7 @@ class CauseListRequest(BaseModel):
     state_code: str
     dist_code: str
     court_complex_code: str
-    court_no: str  # e.g. "3^47" or "3%5E47"
+    court_no: str  # e.g. "3^55" or "3%5E55"
     causelist_date: str  # DD-MM-YYYY or YYYY-MM-DD (normalized below)
     captcha_text: str = Field(..., min_length=3, max_length=12)
     session_cookies: dict[str, str] = Field(default_factory=dict)
@@ -62,6 +66,9 @@ class CauseListRequest(BaseModel):
     court_name_txt: str = ""
     est_code: str = ""
     selprevdays: str = "0"
+    delimeter_value: str | None = None
+    extra_header_name: str | None = None
+    extra_header_value: str | None = None
 
 
 def normalize_cnr(cnr: str) -> str:
@@ -510,16 +517,27 @@ async def fetch_cause_list(payload: CauseListRequest):
         "app_token": payload.app_token.strip(),
     }
 
+    delimeter_val = (payload.delimeter_value or ECOURTS_DELIMETER_VALUE).strip()
+    extra_name = (payload.extra_header_name or ECOURTS_EXTRA_HEADER_NAME).strip()
+    extra_val = (payload.extra_header_value or delimeter_val).strip()
+
+    extra_headers: dict[str, str] = {
+        "Origin": "https://services.ecourts.gov.in",
+        "Referer": "https://services.ecourts.gov.in/",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+    }
+    if delimeter_val:
+        extra_headers[ECOURTS_DELIMETER_NAME] = delimeter_val
+    if extra_name and extra_val:
+        extra_headers[extra_name] = extra_val
+
     async with build_client(payload.session_cookies) as client:
         try:
             resp = await client.post(
                 urljoin(ECOURTS_BASE, CAUSELIST_PATH),
                 data=form_data,
-                headers={
-                    "Origin": ECOURTS_BASE.rstrip("/"),
-                    "Referer": urljoin(ECOURTS_BASE, CAUSELIST_PAGE_PATH),
-                    "X-Requested-With": "XMLHttpRequest",
-                },
+                headers=extra_headers,
             )
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"Upstream connection error: {exc}")
