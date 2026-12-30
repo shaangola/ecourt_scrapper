@@ -215,6 +215,58 @@ async def _to_data_uri_from_img_src(
     return f"data:{ct};base64,{b64}", "ok"
 
 
+async def _fetch_ecourts_captcha(
+    client: httpx.AsyncClient,
+) -> tuple[str | None, str, str | None, str]:
+    """POSTs to eCourts getCaptcha first (returns app_token + HTML), falling back to GET."""
+    cap_resp = None
+    try:
+        cap_resp = await client.post(
+            urljoin(ECOURTS_BASE, CAPTCHA_PATH),
+            data={"ajax_req": "true", "app_token": ""},
+        )
+    except httpx.HTTPError:
+        cap_resp = None
+
+    if cap_resp is None or cap_resp.status_code != 200:
+        try:
+            cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
+        except httpx.HTTPError as exc:
+            return None, "", None, f"captcha_fetch_error={type(exc).__name__}: {exc}"
+
+    if cap_resp.status_code != 200:
+        return None, "", None, f"captcha status={cap_resp.status_code}"
+
+    content_type = cap_resp.headers.get("content-type", "").lower()
+    app_token = ""
+    debug_src: str | None = None
+
+    if "image/" in content_type:
+        ct = content_type.split(";")[0].strip()
+        return f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode(), "", None, "ok"
+
+    parsed_json, _ = _decode_json_payload(cap_resp.text)
+    if parsed_json:
+        app_token = str(parsed_json.get("app_token") or "").strip()
+        html_fragment = str(
+            parsed_json.get("div_captcha")
+            or parsed_json.get("captcha_html")
+            or parsed_json.get("html")
+            or ""
+        )
+    else:
+        html_fragment = cap_resp.text
+
+    soup = BeautifulSoup(html_fragment, "html.parser")
+    img = soup.find("img")
+    if img and img.get("src"):
+        debug_src = str(img["src"])
+        captcha_uri, diag = await _to_data_uri_from_img_src(client, debug_src)
+        return captcha_uri, app_token, debug_src, diag
+
+    return None, app_token, debug_src, "no_img_in_captcha_response"
+
+
 @app.get("/")
 def root():
     return {"service": "NyaySetu Court API", "health": "/api/health"}
@@ -225,6 +277,43 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/api/causelist/init")
+async def init_causelist_lookup():
+    async with build_client() as client:
+        try:
+            await client.get(ECOURTS_BASE)
+        except httpx.HTTPError as exc:
+            return {
+                "cached": False,
+                "captcha": None,
+                "blocked_upstream": True,
+                "fallback_portal_url": ECOURTS_BASE,
+                "diag": f"init error={type(exc).__name__}: {exc}",
+                "app_token": "",
+                "session_cookies": dict(client.cookies),
+            }
+
+        captcha_uri, app_token, debug_src, diag = await _fetch_ecourts_captcha(client)
+        if not captcha_uri:
+            return {
+                "cached": False,
+                "captcha": None,
+                "blocked_upstream": True,
+                "fallback_portal_url": ECOURTS_BASE,
+                "diag": f"raw_src={debug_src!r}, {diag}",
+                "app_token": app_token,
+                "session_cookies": dict(client.cookies),
+            }
+
+        return {
+            "cached": False,
+            "captcha": captcha_uri,
+            "blocked_upstream": False,
+            "app_token": app_token,
+            "session_cookies": dict(client.cookies),
+        }
+
+
 @app.get("/api/case/{cnr}/init")
 async def init_case_lookup(cnr: str):
     clean_cnr = normalize_cnr(cnr)
@@ -232,7 +321,6 @@ async def init_case_lookup(cnr: str):
     async with build_client() as client:
         try:
             await client.get(ECOURTS_BASE)
-            cap_resp = await client.get(urljoin(ECOURTS_BASE, CAPTCHA_PATH))
         except httpx.HTTPError as exc:
             return {
                 "cached": False,
@@ -241,48 +329,11 @@ async def init_case_lookup(cnr: str):
                 "blocked_upstream": True,
                 "fallback_portal_url": ECOURTS_BASE,
                 "diag": f"init error={type(exc).__name__}: {exc}",
+                "app_token": "",
                 "session_cookies": dict(client.cookies),
             }
 
-        if cap_resp.status_code != 200:
-            return {
-                "cached": False,
-                "cnr": clean_cnr,
-                "captcha": None,
-                "blocked_upstream": True,
-                "fallback_portal_url": ECOURTS_BASE,
-                "diag": f"captcha status={cap_resp.status_code}",
-                "session_cookies": dict(client.cookies),
-            }
-
-        content_type = cap_resp.headers.get("content-type", "").lower()
-        captcha_uri: str | None = None
-        debug_src: str | None = None
-        diag = ""
-        app_token = ""
-
-        if "image/" in content_type:
-            ct = content_type.split(";")[0].strip()
-            captcha_uri = f"data:{ct};base64," + base64.b64encode(cap_resp.content).decode()
-        else:
-            parsed_json, _ = _decode_json_payload(cap_resp.text)
-            if parsed_json:
-                app_token = str(parsed_json.get("app_token") or "")
-                html_fragment = str(
-                    parsed_json.get("div_captcha")
-                    or parsed_json.get("captcha_html")
-                    or parsed_json.get("html")
-                    or ""
-                )
-            else:
-                html_fragment = cap_resp.text
-
-            soup = BeautifulSoup(html_fragment, "html.parser")
-            img = soup.find("img")
-            if img and img.get("src"):
-                debug_src = img["src"]
-                captcha_uri, diag = await _to_data_uri_from_img_src(client, debug_src)
-
+        captcha_uri, app_token, debug_src, diag = await _fetch_ecourts_captcha(client)
         if not captcha_uri:
             return {
                 "cached": False,
@@ -351,6 +402,12 @@ async def verify_case_lookup(payload: CaptchaVerifyRequest):
 
 @app.post("/api/causelist/fetch")
 async def fetch_cause_list(payload: CauseListRequest):
+    if not payload.app_token.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="app_token is required. Call /api/causelist/init and refresh CAPTCHA first.",
+        )
+
     dmy_date = normalize_date_dmy(payload.causelist_date)
     court_no_raw = unquote(payload.court_no.strip())
 
@@ -366,7 +423,7 @@ async def fetch_cause_list(payload: CauseListRequest):
         "cicri": payload.cicri,
         "selprevdays": payload.selprevdays,
         "ajax_req": "true",
-        "app_token": payload.app_token,
+        "app_token": payload.app_token.strip(),
     }
 
     async with build_client(payload.session_cookies) as client:
